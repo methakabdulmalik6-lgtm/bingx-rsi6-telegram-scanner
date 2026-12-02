@@ -4,78 +4,68 @@ import time
 import json
 import requests
 
-BASE_URLS = [
-    "https://open-api.bingx.com",
-    "https://open-api.bingx.pro"
-]
-
+BASE = "https://open-api.bingx.com"
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 
 STATE_FILE = "alert_state.json"
 RSI_LENGTH = 6
+session = requests.Session()
 
 def api_get(path, params=None):
-    for base in BASE_URLS:
-        try:
-            response = requests.get(
-                base + path,
-                params=params or {},
-                timeout=20
-            )
-            response.raise_for_status()
-            result = response.json()
+    response = session.get(
+        BASE + path, params=params or {}, timeout=30
+    )
+    response.raise_for_status()
+    result = response.json()
+    if result.get("code") != 0:
+        raise RuntimeError(result.get("msg", "BingX API error"))
+    return result["data"]
 
-            if result.get("code") != 0:
-                raise Exception(result.get("msg", "BingX API error"))
-
-            return result["data"]
-        except Exception:
-            if base == BASE_URLS[-1]:
-                raise
-    return None
-
-def get_rsi(closes, period=6):
-    if len(closes) < period + 2:
+def get_rsi(closes):
+    if len(closes) < RSI_LENGTH + 1:
         return None
 
     changes = [
         closes[i] - closes[i - 1]
         for i in range(1, len(closes))
     ]
-
     gains = [max(x, 0) for x in changes]
     losses = [max(-x, 0) for x in changes]
 
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
+    avg_gain = sum(gains[:RSI_LENGTH]) / RSI_LENGTH
+    avg_loss = sum(losses[:RSI_LENGTH]) / RSI_LENGTH
 
-    for i in range(period, len(gains)):
+    for i in range(RSI_LENGTH, len(gains)):
         avg_gain = (
-            avg_gain * (period - 1) + gains[i]
-        ) / period
+            avg_gain * (RSI_LENGTH - 1) + gains[i]
+        ) / RSI_LENGTH
         avg_loss = (
-            avg_loss * (period - 1) + losses[i]
-        ) / period
+            avg_loss * (RSI_LENGTH - 1) + losses[i]
+        ) / RSI_LENGTH
 
+    if avg_gain == 0 and avg_loss == 0:
+        return 50.0
     if avg_loss == 0:
-        return 100.0 if avg_gain > 0 else 50.0
+        return 100.0
 
     rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
 
 def send_telegram(message):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    response = requests.post(
+    response = session.post(
         url,
         json={"chat_id": CHAT_ID, "text": message},
-        timeout=20
+        timeout=30
     )
     response.raise_for_status()
+    if not response.json().get("ok"):
+        raise RuntimeError("Telegram rejected the message")
 
 def load_state():
     try:
-        with open(STATE_FILE, "r") as f:
+        with open(STATE_FILE) as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
@@ -85,24 +75,29 @@ def save_state(state):
         json.dump(state, f, indent=2)
 
 def scan():
-    print("Getting BingX USDT perpetual contracts...")
+    server = api_get("/openApi/swap/v2/server/time")
+    now = int(server["serverTime"])
 
     contracts = api_get("/openApi/swap/v2/quote/contracts")
 
     symbols = sorted({
         item["symbol"]
         for item in contracts
-        if item.get("symbol", "").endswith("-USDT")
+        if item.get("status") == 1
+        and item.get("currency") == "USDT"
+        and item.get("symbol", "").endswith("-USDT")
     })
 
-    print(f"Found {len(symbols)} contracts.")
-
+    print(f"Active USDT contracts: {len(symbols)}")
     state = load_state()
 
     for index, symbol in enumerate(symbols, 1):
-        print(f"[{index}/{len(symbols)}] Checking {symbol}")
+        print(f"{index}/{len(symbols)}: {symbol}")
 
-        for interval in ["1h", "1d"]:
+        for interval, duration in [
+            ("1h", 3600000),
+            ("1d", 86400000)
+        ]:
             try:
                 candles = api_get(
                     "/openApi/swap/v3/quote/klines",
@@ -113,32 +108,33 @@ def scan():
                     }
                 )
 
-                if not candles or len(candles) < 10:
-                    continue
+                candles = sorted(
+                    candles, key=lambda c: int(c["time"])
+                )
 
-                # Use closed candles only
-                closed = candles[:-1]
+                # Keep only fully closed candles
+                closed = [
+                    c for c in candles
+                    if int(c["time"]) + duration <= now
+                ]
+
                 closes = [float(c["close"]) for c in closed]
-                rsi = get_rsi(closes, RSI_LENGTH)
+                rsi = get_rsi(closes)
 
                 if rsi is None:
                     continue
 
                 candle_time = str(closed[-1]["time"])
-
                 conditions = []
 
-                if interval == "1h":
-                    if rsi <= 5:
-                        conditions.append("Oversold (RSI <= 5)")
-                    if rsi >= 98:
-                        conditions.append("Overbought (RSI >= 98)")
+                if rsi <= 5:
+                    conditions.append("Oversold <= 5")
 
-                if interval == "1d":
-                    if rsi <= 5:
-                        conditions.append("Oversold (RSI <= 5)")
-                    if rsi >= 97:
-                        conditions.append("Overbought (RSI >= 97)")
+                upper_limit = 98 if interval == "1h" else 97
+                if rsi >= upper_limit:
+                    conditions.append(
+                        f"Overbought >= {upper_limit}"
+                    )
 
                 for condition in conditions:
                     key = f"{symbol}_{interval}_{condition}"
@@ -158,13 +154,13 @@ def scan():
                     send_telegram(message)
                     state[key] = candle_time
                     save_state(state)
-
-                    print(f"Alert sent: {symbol} {interval} RSI {rsi:.2f}")
+                    print(f"Alert sent: {symbol} {interval}")
 
             except Exception as error:
-                print(f"Error with {symbol} {interval}: {error}")
+                print(f"Error {symbol} {interval}: {error}")
 
-            time.sleep(0.06)
+            # BingX documents a 1 request/second limit for klines
+            time.sleep(1.1)
 
     save_state(state)
     print("Scan completed.")
