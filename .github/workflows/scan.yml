@@ -1,3 +1,4 @@
+
 name: BingX RSI 6 Continuous REST Scanner
 
 on:
@@ -46,6 +47,8 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_ALLOWED_USER_ID: ${{ secrets.TELEGRAM_ALLOWED_USER_ID }}
           RUN_MINUTES: "345"
           CYCLE_PAUSE_SECONDS: "1"
         run: python scanner.py
