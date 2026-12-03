@@ -13,16 +13,23 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 # ============================================================
-# BingX RSI 6 Telegram Scanner - REST API continuous loop / GitHub Actions
-# Runs for a bounded session, then GitHub Actions stops the job.
-# Kline REST calls are conservatively paced at about one request per second.
+# BingX RSI 6 Telegram Scanner
+# REST API + Telegram Private Message Forwarding
+# GitHub Actions - Bounded Continuous Session
 # ============================================================
 
 BASE_URL = "https://open-api.bingx.com"
+TELEGRAM_API = "https://api.telegram.org/bot"
+
 STATE_FILE = Path("alert_state.json")
 LOCAL_TZ = ZoneInfo("Asia/Aden")
 
+# ============================================================
+# ORIGINAL RSI SETTINGS - PRESERVED
+# ============================================================
+
 RSI_LENGTH = 6
+
 TIMEFRAMES = {
     "1h": {"interval": "1h", "long": 5.0, "short": 98.0},
     "1d": {"interval": "1d", "long": 8.0, "short": 96.0},
@@ -31,31 +38,66 @@ TIMEFRAMES = {
 KLINE_LIMIT = 100
 MAX_WORKERS = 20
 
-# General market-data pacing; kline calls have a stricter separate limiter.
 GLOBAL_REQUEST_INTERVAL = 0.025
 KLINE_REQUEST_INTERVAL = 1.05
 
+# ============================================================
+# TELEGRAM CONFIGURATION
+# ============================================================
+
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+
+# Existing RSI destination - unchanged
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+
+# New destination for manually forwarded messages
+TELEGRAM_CHANNEL_ID = os.environ["TELEGRAM_CHANNEL_ID"]
+
+# Only this Telegram user can forward messages
+TELEGRAM_ALLOWED_USER_ID = int(
+    os.environ["TELEGRAM_ALLOWED_USER_ID"]
+)
+
+# ============================================================
+# LOGGING
+# ============================================================
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
 
+# ============================================================
+# THREADING AND RATE LIMITERS
+# ============================================================
+
 _thread_local = threading.local()
+
 _global_rate_lock = threading.Lock()
 _last_global_request = 0.0
+
 _kline_rate_lock = threading.Lock()
 _last_kline_request = 0.0
+
 _price_rate_lock = threading.Lock()
 _last_price_request = 0.0
 
+# Telegram receiver state
+_telegram_stop_event = threading.Event()
+_telegram_update_offset = None
+
+
+# ============================================================
+# HTTP SESSION
+# ============================================================
 
 def get_session():
     """One reusable HTTP session per worker thread."""
+
     if not hasattr(_thread_local, "session"):
+
         session = requests.Session()
+
         retry = Retry(
             total=3,
             connect=3,
@@ -65,116 +107,214 @@ def get_session():
             allowed_methods=frozenset(["GET"]),
             respect_retry_after_header=True,
         )
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=30, pool_maxsize=30)
+
+        adapter = HTTPAdapter(
+            max_retries=retry,
+            pool_connections=30,
+            pool_maxsize=30,
+        )
+
         session.mount("https://", adapter)
+
         _thread_local.session = session
+
     return _thread_local.session
 
 
-def pace_bingx_requests(path):
-    global _last_global_request, _last_kline_request
+# ============================================================
+# BINGX REQUEST PACING
+# ============================================================
 
-    # Conservative pacing for klines: no more than one request per second
-    # across all symbols from this runner/IP.
-    if path.endswith('/klines'):
+def pace_bingx_requests(path):
+
+    global _last_global_request
+    global _last_kline_request
+
+    if path.endswith("/klines"):
+
         with _kline_rate_lock:
+
             now = time.monotonic()
-            wait = KLINE_REQUEST_INTERVAL - (now - _last_kline_request)
+
+            wait = KLINE_REQUEST_INTERVAL - (
+                now - _last_kline_request
+            )
+
             if wait > 0:
                 time.sleep(wait)
+
             _last_kline_request = time.monotonic()
+
         return
 
     with _global_rate_lock:
+
         now = time.monotonic()
-        wait = GLOBAL_REQUEST_INTERVAL - (now - _last_global_request)
+
+        wait = GLOBAL_REQUEST_INTERVAL - (
+            now - _last_global_request
+        )
+
         if wait > 0:
             time.sleep(wait)
+
         _last_global_request = time.monotonic()
 
 
 def bingx_get(path, params=None):
+
     pace_bingx_requests(path)
+
     response = get_session().get(
         BASE_URL + path,
         params=params or {},
         timeout=25,
     )
+
     response.raise_for_status()
+
     payload = response.json()
 
     if not isinstance(payload, dict):
-        raise RuntimeError(f"Unexpected BingX response for {path}")
+        raise RuntimeError(
+            f"Unexpected BingX response for {path}"
+        )
 
     code = payload.get("code", 0)
+
     if str(code) not in ("0", "None"):
+
         raise RuntimeError(
-            f"BingX error {code}: {payload.get('msg', 'Unknown error')}"
+            f"BingX error {code}: "
+            f"{payload.get('msg', 'Unknown error')}"
         )
 
     return payload.get("data")
 
 
+# ============================================================
+# STATE MANAGEMENT - ORIGINAL ALERT STATE
+# ============================================================
+
 def load_state():
+
     if not STATE_FILE.exists():
         return {"zones": {}}
 
     try:
+
         with STATE_FILE.open("r", encoding="utf-8") as file:
             data = json.load(file)
+
         if not isinstance(data, dict):
             return {"zones": {}}
+
         zones = data.get("zones", {})
-        return {"zones": zones if isinstance(zones, dict) else {}}
+
+        return {
+            "zones": zones if isinstance(zones, dict) else {}
+        }
+
     except Exception as exc:
-        logging.warning("Could not read saved state; starting fresh: %s", exc)
+
+        logging.warning(
+            "Could not read saved state; starting fresh: %s",
+            exc,
+        )
+
         return {"zones": {}}
 
 
 def save_state(state):
+
     temporary = STATE_FILE.with_suffix(".tmp")
+
     with temporary.open("w", encoding="utf-8") as file:
-        json.dump(state, file, ensure_ascii=False, indent=2)
+
+        json.dump(
+            state,
+            file,
+            ensure_ascii=False,
+            indent=2,
+        )
+
     temporary.replace(STATE_FILE)
 
 
+# ============================================================
+# BINGX CONTRACTS
+# ============================================================
+
 def get_active_usdt_contracts():
-    data = bingx_get("/openApi/swap/v2/quote/contracts")
+
+    data = bingx_get(
+        "/openApi/swap/v2/quote/contracts"
+    )
+
     if not isinstance(data, list):
-        raise RuntimeError("BingX contracts response was not a list")
+        raise RuntimeError(
+            "BingX contracts response was not a list"
+        )
 
     symbols = []
+
     for contract in data:
-        symbol = str(contract.get("symbol", "")).upper()
-        status = str(contract.get("status", ""))
-        currency = str(contract.get("currency", "")).upper()
+
+        symbol = str(
+            contract.get("symbol", "")
+        ).upper()
+
+        status = str(
+            contract.get("status", "")
+        )
+
+        currency = str(
+            contract.get("currency", "")
+        ).upper()
 
         if (
             symbol.endswith("-USDT")
             and currency == "USDT"
             and status == "1"
         ):
+
             symbols.append(symbol)
 
     return sorted(set(symbols))
 
 
 def get_24h_ticker_map():
-    data = bingx_get("/openApi/swap/v2/quote/ticker")
+
+    data = bingx_get(
+        "/openApi/swap/v2/quote/ticker"
+    )
+
     if isinstance(data, dict):
         data = [data]
+
     if not isinstance(data, list):
         return {}
 
     result = {}
+
     for item in data:
-        symbol = str(item.get("symbol", "")).upper()
+
+        symbol = str(
+            item.get("symbol", "")
+        ).upper()
+
         if symbol:
             result[symbol] = item
+
     return result
 
 
+# ============================================================
+# KLINES
+# ============================================================
+
 def get_klines(symbol, interval):
+
     data = bingx_get(
         "/openApi/swap/v3/quote/klines",
         {
@@ -185,81 +325,155 @@ def get_klines(symbol, interval):
     )
 
     if not isinstance(data, list):
-        raise RuntimeError(f"No kline list for {symbol} {interval}")
+
+        raise RuntimeError(
+            f"No kline list for {symbol} {interval}"
+        )
 
     candles = []
+
     for candle in data:
+
         try:
+
             candles.append({
                 "time": int(candle["time"]),
                 "close": float(candle["close"]),
             })
+
         except (KeyError, TypeError, ValueError):
+
             continue
 
-    candles.sort(key=lambda item: item["time"])
+    candles.sort(
+        key=lambda item: item["time"]
+    )
+
     if len(candles) < RSI_LENGTH + 1:
-        raise RuntimeError(f"Not enough candles for {symbol} {interval}")
+
+        raise RuntimeError(
+            f"Not enough candles for {symbol} {interval}"
+        )
 
     return candles
 
 
+# ============================================================
+# RSI CALCULATION - ORIGINAL WILDER METHOD
+# ============================================================
+
 def calculate_rsi(closes, length=RSI_LENGTH):
-    """Wilder RSI, using the latest close returned by BingX."""
+
     if len(closes) < length + 1:
         return None
 
-    changes = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
-    gains = [max(change, 0.0) for change in changes]
-    losses = [max(-change, 0.0) for change in changes]
+    changes = [
+        closes[i] - closes[i - 1]
+        for i in range(1, len(closes))
+    ]
+
+    gains = [
+        max(change, 0.0)
+        for change in changes
+    ]
+
+    losses = [
+        max(-change, 0.0)
+        for change in changes
+    ]
 
     avg_gain = sum(gains[:length]) / length
     avg_loss = sum(losses[:length]) / length
 
     for index in range(length, len(gains)):
-        avg_gain = ((avg_gain * (length - 1)) + gains[index]) / length
-        avg_loss = ((avg_loss * (length - 1)) + losses[index]) / length
+
+        avg_gain = (
+            (avg_gain * (length - 1))
+            + gains[index]
+        ) / length
+
+        avg_loss = (
+            (avg_loss * (length - 1))
+            + losses[index]
+        ) / length
 
     if avg_gain == 0 and avg_loss == 0:
         return 50.0
+
     if avg_loss == 0:
         return 100.0
+
     if avg_gain == 0:
         return 0.0
 
     relative_strength = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + relative_strength))
 
+    return 100.0 - (
+        100.0 / (1.0 + relative_strength)
+    )
+
+
+# ============================================================
+# SCAN ONE SYMBOL - ORIGINAL
+# ============================================================
 
 def scan_one_symbol(symbol):
-    """Fetch both timeframes; global kline limiter paces all symbols."""
+
     output = []
+
     for index, timeframe in enumerate(("1h", "1d")):
+
         try:
-            candles = get_klines(symbol, TIMEFRAMES[timeframe]["interval"])
-            rsi = calculate_rsi([candle["close"] for candle in candles])
+
+            candles = get_klines(
+                symbol,
+                TIMEFRAMES[timeframe]["interval"],
+            )
+
+            rsi = calculate_rsi(
+                [candle["close"] for candle in candles]
+            )
+
             output.append({
+
                 "symbol": symbol,
                 "timeframe": timeframe,
                 "rsi": rsi,
                 "candle_time": candles[-1]["time"],
-            })
-        except Exception as exc:
-            logging.warning("Skip %s %s: %s", symbol, timeframe, exc)
 
+            })
+
+        except Exception as exc:
+
+            logging.warning(
+                "Skip %s %s: %s",
+                symbol,
+                timeframe,
+                exc,
+            )
 
     return output
 
 
+# ============================================================
+# LATEST PRICE
+# ============================================================
+
 def get_latest_price(symbol):
-    """Fetch the latest traded price immediately before sending an alert."""
+
     global _last_price_request
 
     with _price_rate_lock:
+
         now = time.monotonic()
-        wait = 1.05 - (now - _last_price_request)
+
+        wait = 1.05 - (
+            now - _last_price_request
+        )
+
         if wait > 0:
             time.sleep(wait)
+
         _last_price_request = time.monotonic()
 
     data = bingx_get(
@@ -268,38 +482,74 @@ def get_latest_price(symbol):
     )
 
     if isinstance(data, list):
+
         data = next(
-            (item for item in data if item.get("symbol") == symbol),
+            (
+                item for item in data
+                if item.get("symbol") == symbol
+            ),
             None,
         )
 
-    if not isinstance(data, dict) or data.get("price") is None:
-        raise RuntimeError(f"Could not get latest price for {symbol}")
+    if (
+        not isinstance(data, dict)
+        or data.get("price") is None
+    ):
+
+        raise RuntimeError(
+            f"Could not get latest price for {symbol}"
+        )
 
     return float(data["price"])
 
 
+# ============================================================
+# MESSAGE FORMATTING - ORIGINAL
+# ============================================================
+
 def format_number(value):
-    return f"{value:,.10f}".rstrip("0").rstrip(".")
+
+    return (
+        f"{value:,.10f}"
+        .rstrip("0")
+        .rstrip(".")
+    )
 
 
 def format_clock(milliseconds):
-    dt = datetime.fromtimestamp(milliseconds / 1000, tz=LOCAL_TZ)
+
+    dt = datetime.fromtimestamp(
+        milliseconds / 1000,
+        tz=LOCAL_TZ,
+    )
+
     return dt.strftime("%I:%M %p")
 
 
 def format_timestamp(dt):
-    return dt.astimezone(LOCAL_TZ).strftime("%H:%M:%S.%f")[:-3]
+
+    return dt.astimezone(
+        LOCAL_TZ
+    ).strftime("%H:%M:%S.%f")[:-3]
 
 
 def get_signal(timeframe, rsi):
+
     settings = TIMEFRAMES[timeframe]
 
     if rsi <= settings["long"]:
-        return "long", f"Oversold <= {settings['long']:g}"
+
+        return (
+            "long",
+            f"Oversold <= {settings['long']:g}",
+        )
 
     if rsi >= settings["short"]:
-        return "short", f"Overbought >= {settings['short']:g}"
+
+        return (
+            "short",
+            f"Overbought >= {settings['short']:g}",
+        )
 
     return None, None
 
@@ -317,22 +567,33 @@ def build_message(
     alert_delay_minutes,
     candle_time,
 ):
+
     return (
+
         "BingX (VIP trading coins)\n\n"
+
         f"Coin: {symbol}\n"
         f"Timeframe: {timeframe}\n"
         f"Signal: {signal_label}\n"
         f"{direction}\n\n"
+
         f"Price: {format_number(price)} USDT\n"
         f"Signal detected: {format_timestamp(detected_at)}\n"
         f"Telegram sent: {format_timestamp(sent_at)}\n"
         f"Delay: {delay_minutes:.5f} minutes\n\n"
+
         f"Volume: 24h Volume {volume_text}\n"
         f"Alert Delay: {alert_delay_minutes:.5f} minutes\n"
         f"Candle time: {format_clock(candle_time)}\n\n"
+
         "Developer: AlHakimi"
+
     )
 
+
+# ============================================================
+# TELEGRAM RSI ALERTS - ORIGINAL DESTINATION PRESERVED
+# ============================================================
 
 def send_telegram_alert(
     symbol,
@@ -344,11 +605,14 @@ def send_telegram_alert(
     volume_text,
     candle_time,
 ):
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
 
-    # The Telegram API response time is measured, then the sent message is
-    # edited once so both timing fields show measured values.
+    url = (
+        f"{TELEGRAM_API}"
+        f"{TELEGRAM_BOT_TOKEN}/sendMessage"
+    )
+
     request_started = datetime.now(LOCAL_TZ)
+
     initial_text = build_message(
         symbol=symbol,
         timeframe=timeframe,
@@ -357,13 +621,19 @@ def send_telegram_alert(
         price=price,
         detected_at=detected_at,
         sent_at=request_started,
-        delay_minutes=max(0.0, (request_started - detected_at).total_seconds() / 60),
+        delay_minutes=max(
+            0.0,
+            (
+                request_started - detected_at
+            ).total_seconds() / 60,
+        ),
         volume_text=volume_text,
         alert_delay_minutes=0.0,
         candle_time=candle_time,
     )
 
     started_monotonic = time.monotonic()
+
     response = requests.post(
         url,
         json={
@@ -372,21 +642,29 @@ def send_telegram_alert(
         },
         timeout=25,
     )
+
     response.raise_for_status()
+
     telegram_result = response.json()
 
     if not telegram_result.get("ok"):
-        raise RuntimeError(f"Telegram send failed: {telegram_result}")
+
+        raise RuntimeError(
+            f"Telegram send failed: {telegram_result}"
+        )
 
     response_finished = datetime.now(LOCAL_TZ)
+
     alert_delay_minutes = (
         time.monotonic() - started_monotonic
     ) / 60.0
+
     total_delay_minutes = (
         response_finished - detected_at
     ).total_seconds() / 60.0
 
     message_id = telegram_result["result"]["message_id"]
+
     final_text = build_message(
         symbol=symbol,
         timeframe=timeframe,
@@ -395,13 +673,23 @@ def send_telegram_alert(
         price=price,
         detected_at=detected_at,
         sent_at=response_finished,
-        delay_minutes=max(0.0, total_delay_minutes),
+        delay_minutes=max(
+            0.0,
+            total_delay_minutes,
+        ),
         volume_text=volume_text,
-        alert_delay_minutes=max(0.0, alert_delay_minutes),
+        alert_delay_minutes=max(
+            0.0,
+            alert_delay_minutes,
+        ),
         candle_time=candle_time,
     )
 
-    edit_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText"
+    edit_url = (
+        f"{TELEGRAM_API}"
+        f"{TELEGRAM_BOT_TOKEN}/editMessageText"
+    )
+
     edit_response = requests.post(
         edit_url,
         json={
@@ -411,47 +699,370 @@ def send_telegram_alert(
         },
         timeout=25,
     )
+
     edit_response.raise_for_status()
+
     edit_result = edit_response.json()
 
     if not edit_result.get("ok"):
+
         logging.warning(
             "Message sent, but timing update failed for %s %s",
             symbol,
             timeframe,
         )
 
-    logging.info("Telegram alert sent: %s %s %s", symbol, timeframe, direction)
+    logging.info(
+        "Telegram alert sent: %s %s %s",
+        symbol,
+        timeframe,
+        direction,
+    )
 
+
+# ============================================================
+# NEW TELEGRAM PRIVATE MESSAGE SYSTEM
+# ============================================================
+
+def telegram_api_request(method, payload=None, timeout=25):
+
+    url = (
+        f"{TELEGRAM_API}"
+        f"{TELEGRAM_BOT_TOKEN}/{method}"
+    )
+
+    response = requests.post(
+        url,
+        json=payload or {},
+        timeout=timeout,
+    )
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if not result.get("ok"):
+
+        error_code = result.get("error_code")
+
+        description = result.get(
+            "description",
+            "Unknown Telegram error",
+        )
+
+        raise RuntimeError(
+            f"Telegram API error {error_code}: {description}"
+        )
+
+    return result["result"]
+
+
+def check_telegram_webhook():
+
+    result = telegram_api_request(
+        "getWebhookInfo"
+    )
+
+    webhook_url = result.get("url", "")
+
+    if webhook_url:
+
+        logging.error(
+            "Telegram Webhook is active. "
+            "getUpdates cannot run simultaneously. "
+            "Webhook was NOT deleted or modified."
+        )
+
+        return False
+
+    logging.info(
+        "Telegram Webhook check passed. "
+        "Long polling can be used."
+    )
+
+    return True
+
+
+def copy_private_message(message):
+
+    sender = message.get("from", {})
+
+    sender_id = sender.get("id")
+
+    # Only the authorized account is allowed
+    if sender_id != TELEGRAM_ALLOWED_USER_ID:
+
+        logging.warning(
+            "Unauthorized Telegram message ignored. "
+            "Sender ID: %s",
+            sender_id,
+        )
+
+        return True
+
+    # Accept messages only from private chats
+    chat = message.get("chat", {})
+
+    if chat.get("type") != "private":
+
+        logging.info(
+            "Non-private Telegram message ignored."
+        )
+
+        return True
+
+    source_chat_id = chat.get("id")
+
+    message_id = message.get("message_id")
+
+    if source_chat_id is None or message_id is None:
+
+        logging.warning(
+            "Telegram message has missing identifiers."
+        )
+
+        return True
+
+    # Copy the original message to the VIP channel
+    # Text, photos, videos and supported media are preserved.
+    telegram_api_request(
+        "copyMessage",
+        {
+            "chat_id": TELEGRAM_CHANNEL_ID,
+            "from_chat_id": source_chat_id,
+            "message_id": message_id,
+        },
+    )
+
+    logging.info(
+        "Private message copied to VIP channel. "
+        "Message ID: %s",
+        message_id,
+    )
+
+    return True
+
+
+def process_telegram_updates(updates):
+
+    global _telegram_update_offset
+
+    for update in updates:
+
+        if _telegram_stop_event.is_set():
+            return
+
+        update_id = update.get("update_id")
+
+        if update_id is None:
+            continue
+
+        message = update.get("message")
+
+        try:
+
+            if isinstance(message, dict):
+
+                copy_private_message(message)
+
+            # Advance offset only after successful processing.
+            # This prevents retrying the same update in this session.
+            _telegram_update_offset = update_id + 1
+
+        except Exception:
+
+            logging.exception(
+                "Telegram update processing failed. "
+                "Update ID: %s. It will be retried.",
+                update_id,
+            )
+
+            # Stop processing this batch so the failed update
+            # is not acknowledged by a later offset request.
+            return
+
+
+def telegram_receiver():
+
+    global _telegram_update_offset
+
+    logging.info(
+        "Starting Telegram private message receiver."
+    )
+
+    # Never remove or modify an existing webhook automatically.
+    try:
+
+        if not check_telegram_webhook():
+
+            logging.error(
+                "Telegram message receiver stopped. "
+                "BingX scanner will continue normally."
+            )
+
+            return
+
+    except Exception:
+
+        logging.exception(
+            "Could not verify Telegram Webhook. "
+            "Receiver will not start."
+        )
+
+        return
+
+    logging.info(
+        "Authorized Telegram User ID: %s",
+        TELEGRAM_ALLOWED_USER_ID,
+    )
+
+    logging.info(
+        "Manual message destination: %s",
+        TELEGRAM_CHANNEL_ID,
+    )
+
+    while not _telegram_stop_event.is_set():
+
+        try:
+
+            payload = {
+                "timeout": 20,
+                "allowed_updates": ["message"],
+            }
+
+            if _telegram_update_offset is not None:
+
+                payload["offset"] = (
+                    _telegram_update_offset
+                )
+
+            updates = telegram_api_request(
+                "getUpdates",
+                payload,
+                timeout=35,
+            )
+
+            if updates:
+
+                process_telegram_updates(updates)
+
+        except requests.exceptions.HTTPError as exc:
+
+            logging.error(
+                "Telegram polling HTTP error: %s",
+                exc,
+            )
+
+            time.sleep(5)
+
+        except requests.exceptions.RequestException as exc:
+
+            logging.warning(
+                "Telegram polling connection error: %s",
+                exc,
+            )
+
+            time.sleep(5)
+
+        except Exception:
+
+            logging.exception(
+                "Unexpected Telegram receiver error."
+            )
+
+            time.sleep(5)
+
+    logging.info(
+        "Telegram private message receiver stopped."
+    )
+
+
+def start_telegram_receiver():
+
+    receiver_thread = threading.Thread(
+        target=telegram_receiver,
+        name="TelegramPrivateReceiver",
+        daemon=True,
+    )
+
+    receiver_thread.start()
+
+    logging.info(
+        "Telegram receiver thread started."
+    )
+
+    return receiver_thread
+
+
+# ============================================================
+# ORIGINAL BINGX SCAN CYCLE
+# ============================================================
 
 def scan_cycle(state):
-    """Scan every active USDT contract once, then persist alert state."""
+
     zones = state["zones"]
 
-    logging.info("Loading active BingX USDT perpetual contracts...")
-    symbols = get_active_usdt_contracts()
-    logging.info("Found %s active USDT contracts", len(symbols))
+    logging.info(
+        "Loading active BingX USDT perpetual contracts..."
+    )
 
-    logging.info("Loading 24h ticker information...")
+    symbols = get_active_usdt_contracts()
+
+    logging.info(
+        "Found %s active USDT contracts",
+        len(symbols),
+    )
+
+    logging.info(
+        "Loading 24h ticker information..."
+    )
+
     ticker_map = get_24h_ticker_map()
 
     scan_results = []
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+
+    with ThreadPoolExecutor(
+        max_workers=MAX_WORKERS
+    ) as executor:
+
         futures = {
-            executor.submit(scan_one_symbol, symbol): symbol
+
+            executor.submit(
+                scan_one_symbol,
+                symbol,
+            ): symbol
+
             for symbol in symbols
+
         }
 
         for future in as_completed(futures):
-            symbol = futures[future]
-            try:
-                scan_results.extend(future.result())
-            except Exception as exc:
-                logging.warning("Worker failed for %s: %s", symbol, exc)
 
-    scan_results.sort(key=lambda item: (item["symbol"], item["timeframe"]))
+            symbol = futures[future]
+
+            try:
+
+                scan_results.extend(
+                    future.result()
+                )
+
+            except Exception as exc:
+
+                logging.warning(
+                    "Worker failed for %s: %s",
+                    symbol,
+                    exc,
+                )
+
+    scan_results.sort(
+        key=lambda item: (
+            item["symbol"],
+            item["timeframe"],
+        )
+    )
 
     for item in scan_results:
+
         symbol = item["symbol"]
         timeframe = item["timeframe"]
         rsi = item["rsi"]
@@ -460,13 +1071,21 @@ def scan_cycle(state):
             continue
 
         state_key = f"{symbol}|{timeframe}"
-        direction, signal_label = get_signal(timeframe, rsi)
+
+        direction, signal_label = get_signal(
+            timeframe,
+            rsi,
+        )
 
         # Leaving both threshold zones rearms this symbol/timeframe.
         if direction is None:
+
             if state_key in zones:
+
                 del zones[state_key]
+
                 save_state(state)
+
             continue
 
         # Still inside the same zone: do not send a duplicate.
@@ -476,14 +1095,22 @@ def scan_cycle(state):
         detected_at = datetime.now(LOCAL_TZ)
 
         try:
+
             price = get_latest_price(symbol)
 
             ticker = ticker_map.get(symbol, {})
+
             quote_volume = ticker.get("quoteVolume")
+
             if quote_volume is None:
+
                 volume_text = "N/A"
+
             else:
-                volume_text = f"{format_number(float(quote_volume))} USDT"
+
+                volume_text = (
+                    f"{format_number(float(quote_volume))} USDT"
+                )
 
             send_telegram_alert(
                 symbol=symbol,
@@ -497,9 +1124,11 @@ def scan_cycle(state):
             )
 
             zones[state_key] = direction
+
             save_state(state)
 
         except Exception as exc:
+
             logging.error(
                 "Could not send alert for %s %s: %s",
                 symbol,
@@ -508,59 +1137,112 @@ def scan_cycle(state):
             )
 
     save_state(state)
-    logging.info("One full scan cycle completed. State saved.")
 
+    logging.info(
+        "One full scan cycle completed. State saved."
+    )
+
+
+# ============================================================
+# MAIN
+# ============================================================
 
 def main():
-    # GitHub-hosted runners have a hard six-hour job execution ceiling.
-    # Stop before that ceiling so setup and cleanup have room to finish.
-    run_minutes = int(os.getenv("RUN_MINUTES", "345"))
-    pause_seconds = float(os.getenv("CYCLE_PAUSE_SECONDS", "1"))
-    run_seconds = max(60, run_minutes * 60)
-    stop_at = time.monotonic() + run_seconds
+
+    run_minutes = int(
+        os.getenv("RUN_MINUTES", "345")
+    )
+
+    pause_seconds = float(
+        os.getenv("CYCLE_PAUSE_SECONDS", "1")
+    )
+
+    run_seconds = max(
+        60,
+        run_minutes * 60,
+    )
+
+    stop_at = (
+        time.monotonic() + run_seconds
+    )
 
     state = load_state()
+
     logging.info(
-        "Starting continuous REST polling for up to %s minutes. "
-        "Pause between full scans: %s second(s).",
+        "Starting BingX scanner and Telegram receiver. "
+        "Run duration: %s minutes. "
+        "Pause between scans: %s seconds.",
         run_minutes,
         pause_seconds,
     )
 
+    # Start private Telegram receiver independently
+    # of the BingX scanning process.
+    start_telegram_receiver()
+
     cycle_number = 0
+
     while time.monotonic() < stop_at:
+
         cycle_number += 1
+
         cycle_started = time.monotonic()
-        logging.info("========== SCAN CYCLE %s ==========", cycle_number)
+
+        logging.info(
+            "========== SCAN CYCLE %s ==========",
+            cycle_number,
+        )
 
         try:
-            scan_cycle(state)
-        except Exception:
-            logging.exception("Scan cycle %s failed; scanner will retry.", cycle_number)
 
-        elapsed = time.monotonic() - cycle_started
-        remaining = stop_at - time.monotonic()
+            scan_cycle(state)
+
+        except Exception:
+
+            logging.exception(
+                "Scan cycle %s failed; scanner will retry.",
+                cycle_number,
+            )
+
+        elapsed = (
+            time.monotonic() - cycle_started
+        )
+
+        remaining = (
+            stop_at - time.monotonic()
+        )
+
         if remaining <= 0:
             break
 
-        # This pause is between complete market-wide passes, not between
-        # individual coins. A full pass itself may take much longer than 1 sec.
-        sleep_for = min(max(0.0, pause_seconds), remaining)
+        sleep_for = min(
+            max(0.0, pause_seconds),
+            remaining,
+        )
+
         logging.info(
-            "Cycle %s took %.1f seconds. Next full pass starts after %.1f second(s).",
+            "Cycle %s took %.1f seconds. "
+            "Next full pass starts after %.1f second(s).",
             cycle_number,
             elapsed,
             sleep_for,
         )
+
         if sleep_for:
             time.sleep(sleep_for)
 
+    # Stop the receiver when the scanner session ends.
+    _telegram_stop_event.set()
+
     save_state(state)
+
     logging.info(
-        "Session finished after the configured run window. "
-        "GitHub Actions will stop this job; start/scheduled next session is separate."
+        "Scanner session finished. "
+        "Telegram receiver stop requested. "
+        "GitHub Actions will stop this job."
     )
 
 
 if __name__ == "__main__":
+
     main()
