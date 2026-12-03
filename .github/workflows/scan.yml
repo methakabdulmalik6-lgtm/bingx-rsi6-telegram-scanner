@@ -1,45 +1,51 @@
-name: BingX RSI 6 Telegram Scanner
+name: BingX RSI 6 Continuous REST Scanner
 
 on:
+  # Start a new bounded session every 6 hours (UTC).
+  # GitHub may delay scheduled starts; this is not an exact timer.
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: bingx-rsi6-continuous-scanner
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: bingx-rsi6-scanner
-  cancel-in-progress: false
-
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # GitHub-hosted jobs are limited to 6 hours. Leave cleanup headroom.
+    timeout-minutes: 355
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Restore previous alert state
+        uses: actions/cache@v4
+        with:
+          path: alert_state.json
+          key: rsi-continuous-state-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            rsi-continuous-state-${{ github.ref_name }}-
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Restore alert state
-        uses: actions/cache@v4
-        with:
-          path: alert_state.json
-          key: bingx-rsi-state-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            bingx-rsi-state-
-
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
-      - name: Run scanner
+      - name: Run continuous REST scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          BATCH_SIZE: "80"
+          RUN_MINUTES: "345"
+          CYCLE_PAUSE_SECONDS: "1"
         run: python scanner.py
