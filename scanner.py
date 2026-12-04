@@ -1,3 +1,5 @@
+
+import html
 import json
 import logging
 import os
@@ -12,6 +14,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+
 # ============================================================
 # BingX RSI 6 Telegram Scanner
 # REST API + Telegram Private Message Forwarding
@@ -24,6 +27,7 @@ TELEGRAM_API = "https://api.telegram.org/bot"
 STATE_FILE = Path("alert_state.json")
 LOCAL_TZ = ZoneInfo("Asia/Aden")
 
+
 # ============================================================
 # ORIGINAL RSI SETTINGS - PRESERVED
 # ============================================================
@@ -31,8 +35,16 @@ LOCAL_TZ = ZoneInfo("Asia/Aden")
 RSI_LENGTH = 6
 
 TIMEFRAMES = {
-    "1h": {"interval": "1h", "long": 5.0, "short": 98.0},
-    "1d": {"interval": "1d", "long": 8.0, "short": 96.0},
+    "1h": {
+        "interval": "1h",
+        "long": 5.0,
+        "short": 98.0,
+    },
+    "1d": {
+        "interval": "1d",
+        "long": 8.0,
+        "short": 96.0,
+    },
 }
 
 KLINE_LIMIT = 100
@@ -41,22 +53,19 @@ MAX_WORKERS = 20
 GLOBAL_REQUEST_INTERVAL = 0.025
 KLINE_REQUEST_INTERVAL = 1.05
 
+
 # ============================================================
 # TELEGRAM CONFIGURATION
 # ============================================================
 
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-
-# Existing RSI destination - unchanged
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-
-# New destination for manually forwarded messages
 TELEGRAM_CHANNEL_ID = os.environ["TELEGRAM_CHANNEL_ID"]
 
-# Only this Telegram user can forward messages
 TELEGRAM_ALLOWED_USER_ID = int(
     os.environ["TELEGRAM_ALLOWED_USER_ID"]
 )
+
 
 # ============================================================
 # LOGGING
@@ -66,6 +75,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
+
 
 # ============================================================
 # THREADING AND RATE LIMITERS
@@ -82,7 +92,6 @@ _last_kline_request = 0.0
 _price_rate_lock = threading.Lock()
 _last_price_request = 0.0
 
-# Telegram receiver state
 _telegram_stop_event = threading.Event()
 _telegram_update_offset = None
 
@@ -193,7 +202,7 @@ def bingx_get(path, params=None):
 
 
 # ============================================================
-# STATE MANAGEMENT - ORIGINAL ALERT STATE
+# STATE MANAGEMENT
 # ============================================================
 
 def load_state():
@@ -414,14 +423,14 @@ def calculate_rsi(closes, length=RSI_LENGTH):
 
 
 # ============================================================
-# SCAN ONE SYMBOL - ORIGINAL
+# SCAN ONE SYMBOL
 # ============================================================
 
 def scan_one_symbol(symbol):
 
     output = []
 
-    for index, timeframe in enumerate(("1h", "1d")):
+    for timeframe in ("1h", "1d"):
 
         try:
 
@@ -504,7 +513,7 @@ def get_latest_price(symbol):
 
 
 # ============================================================
-# MESSAGE FORMATTING - ORIGINAL
+# MESSAGE FORMATTING
 # ============================================================
 
 def format_number(value):
@@ -533,6 +542,10 @@ def format_timestamp(dt):
     ).strftime("%H:%M:%S.%f")[:-3]
 
 
+# ============================================================
+# SIGNAL SETTINGS - ORIGINAL THRESHOLDS PRESERVED
+# ============================================================
+
 def get_signal(timeframe, rsi):
 
     settings = TIMEFRAMES[timeframe]
@@ -541,18 +554,23 @@ def get_signal(timeframe, rsi):
 
         return (
             "long",
-            f"Oversold <= {settings['long']:g}",
+            "LONG <= 🟢",
         )
 
     if rsi >= settings["short"]:
 
         return (
             "short",
-            f"Overbought >= {settings['short']:g}",
+            "SHORT >= 🔴",
         )
 
     return None, None
 
+
+# ============================================================
+# UNIFIED MESSAGE DESIGN - LONG AND SHORT
+# BOTH SIGNALS USE THE SAME TEMPLATE
+# ============================================================
 
 def build_message(
     symbol,
@@ -568,160 +586,62 @@ def build_message(
     candle_time,
 ):
 
-    return (
+    safe_symbol = html.escape(str(symbol))
+    safe_timeframe = html.escape(str(timeframe))
+    safe_signal = html.escape(str(signal_label))
+    safe_volume = html.escape(str(volume_text))
 
-        "BingX (VIP trading coins)\n\n"
+    direction_upper = str(direction).upper()
 
-        f"Coin: {symbol}\n"
-        f"Timeframe: {timeframe}\n"
-        f"Signal: {signal_label}\n"
-        f"{direction}\n\n"
+    if direction_upper == "LONG":
 
-        f"Price: {format_number(price)} USDT\n"
-        f"Signal detected: {format_timestamp(detected_at)}\n"
-        f"Telegram sent: {format_timestamp(sent_at)}\n"
-        f"Delay: {delay_minutes:.5f} minutes\n\n"
+        signal_display = "LONG <= 🟢"
 
-        f"Volume: 24h Volume {volume_text}\n"
-        f"Alert Delay: {alert_delay_minutes:.5f} minutes\n"
-        f"Candle time: {format_clock(candle_time)}\n\n"
+    elif direction_upper == "SHORT":
 
-        "Developer: AlHakimi"
+        signal_display = "SHORT >= 🔴"
+
+    else:
+
+        signal_display = signal_label
+
+    safe_signal = html.escape(str(signal_display))
+
+    message = (
+
+        "<b>BingX (VIP trading coins)</b>\n\n"
+
+        f"<b>Coin: {safe_symbol}</b>\n"
+        f"<b>Timeframe: {safe_timeframe}</b>\n"
+        f"<b>Signal: {safe_signal}</b>\n\n"
+
+        f"<b>Price: {format_number(price)} USDT</b>\n"
+
+        f"<b>Signal detected: "
+        f"{format_timestamp(detected_at)}</b>\n"
+
+        f"<b>Telegram sent: "
+        f"{format_timestamp(sent_at)}</b>\n"
+
+        f"<b>Delay: {delay_minutes:.5f} minutes</b>\n\n"
+
+        f"<b>Volume: 24h Volume {safe_volume}</b>\n"
+
+        f"<b>Alert Delay: "
+        f"{alert_delay_minutes:.5f} minutes</b>\n"
+
+        f"<b>Candle time: "
+        f"{format_clock(candle_time)}</b>\n\n"
+
+        "<b>Developer: AlHakimi</b>"
 
     )
+
+    return message
 
 
 # ============================================================
-# TELEGRAM RSI ALERTS - ORIGINAL DESTINATION PRESERVED
-# ============================================================
-
-def send_telegram_alert(
-    symbol,
-    timeframe,
-    signal_label,
-    direction,
-    price,
-    detected_at,
-    volume_text,
-    candle_time,
-):
-
-    url = (
-        f"{TELEGRAM_API}"
-        f"{TELEGRAM_BOT_TOKEN}/sendMessage"
-    )
-
-    request_started = datetime.now(LOCAL_TZ)
-
-    initial_text = build_message(
-        symbol=symbol,
-        timeframe=timeframe,
-        signal_label=signal_label,
-        direction=direction,
-        price=price,
-        detected_at=detected_at,
-        sent_at=request_started,
-        delay_minutes=max(
-            0.0,
-            (
-                request_started - detected_at
-            ).total_seconds() / 60,
-        ),
-        volume_text=volume_text,
-        alert_delay_minutes=0.0,
-        candle_time=candle_time,
-    )
-
-    started_monotonic = time.monotonic()
-
-    response = requests.post(
-        url,
-        json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": initial_text,
-        },
-        timeout=25,
-    )
-
-    response.raise_for_status()
-
-    telegram_result = response.json()
-
-    if not telegram_result.get("ok"):
-
-        raise RuntimeError(
-            f"Telegram send failed: {telegram_result}"
-        )
-
-    response_finished = datetime.now(LOCAL_TZ)
-
-    alert_delay_minutes = (
-        time.monotonic() - started_monotonic
-    ) / 60.0
-
-    total_delay_minutes = (
-        response_finished - detected_at
-    ).total_seconds() / 60.0
-
-    message_id = telegram_result["result"]["message_id"]
-
-    final_text = build_message(
-        symbol=symbol,
-        timeframe=timeframe,
-        signal_label=signal_label,
-        direction=direction,
-        price=price,
-        detected_at=detected_at,
-        sent_at=response_finished,
-        delay_minutes=max(
-            0.0,
-            total_delay_minutes,
-        ),
-        volume_text=volume_text,
-        alert_delay_minutes=max(
-            0.0,
-            alert_delay_minutes,
-        ),
-        candle_time=candle_time,
-    )
-
-    edit_url = (
-        f"{TELEGRAM_API}"
-        f"{TELEGRAM_BOT_TOKEN}/editMessageText"
-    )
-
-    edit_response = requests.post(
-        edit_url,
-        json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "message_id": message_id,
-            "text": final_text,
-        },
-        timeout=25,
-    )
-
-    edit_response.raise_for_status()
-
-    edit_result = edit_response.json()
-
-    if not edit_result.get("ok"):
-
-        logging.warning(
-            "Message sent, but timing update failed for %s %s",
-            symbol,
-            timeframe,
-        )
-
-    logging.info(
-        "Telegram alert sent: %s %s %s",
-        symbol,
-        timeframe,
-        direction,
-    )
-
-
-# ============================================================
-# NEW TELEGRAM PRIVATE MESSAGE SYSTEM
+# TELEGRAM API HELPER
 # ============================================================
 
 def telegram_api_request(method, payload=None, timeout=25):
@@ -757,6 +677,177 @@ def telegram_api_request(method, payload=None, timeout=25):
     return result["result"]
 
 
+# ============================================================
+# TELEGRAM RSI ALERTS
+# PRIVATE CHAT + VIP CHANNEL
+# ============================================================
+
+def send_telegram_alert(
+    symbol,
+    timeframe,
+    signal_label,
+    direction,
+    price,
+    detected_at,
+    volume_text,
+    candle_time,
+):
+
+    destinations = list(dict.fromkeys([
+        str(TELEGRAM_CHAT_ID),
+        str(TELEGRAM_CHANNEL_ID),
+    ]))
+
+    request_started = datetime.now(LOCAL_TZ)
+    started_monotonic = time.monotonic()
+
+    initial_text = build_message(
+        symbol=symbol,
+        timeframe=timeframe,
+        signal_label=signal_label,
+        direction=direction,
+        price=price,
+        detected_at=detected_at,
+        sent_at=request_started,
+        delay_minutes=max(
+            0.0,
+            (
+                request_started - detected_at
+            ).total_seconds() / 60,
+        ),
+        volume_text=volume_text,
+        alert_delay_minutes=0.0,
+        candle_time=candle_time,
+    )
+
+    sent_messages = []
+    send_errors = []
+
+    # Send the same complete message to both destinations.
+    for destination in destinations:
+
+        try:
+
+            result = telegram_api_request(
+                "sendMessage",
+                {
+                    "chat_id": destination,
+                    "text": initial_text,
+                    "parse_mode": "HTML",
+                },
+            )
+
+            sent_messages.append({
+                "chat_id": destination,
+                "message_id": result["message_id"],
+            })
+
+            logging.info(
+                "Initial RSI alert sent to destination %s. "
+                "Message ID: %s",
+                destination,
+                result["message_id"],
+            )
+
+        except Exception as exc:
+
+            send_errors.append(
+                f"{destination}: {exc}"
+            )
+
+            logging.exception(
+                "Initial RSI alert failed for destination %s",
+                destination,
+            )
+
+    if not sent_messages:
+
+        raise RuntimeError(
+            "RSI alert could not be sent to any Telegram destination."
+        )
+
+    response_finished = datetime.now(LOCAL_TZ)
+
+    alert_delay_minutes = (
+        time.monotonic() - started_monotonic
+    ) / 60.0
+
+    total_delay_minutes = (
+        response_finished - detected_at
+    ).total_seconds() / 60.0
+
+    final_text = build_message(
+        symbol=symbol,
+        timeframe=timeframe,
+        signal_label=signal_label,
+        direction=direction,
+        price=price,
+        detected_at=detected_at,
+        sent_at=response_finished,
+        delay_minutes=max(
+            0.0,
+            total_delay_minutes,
+        ),
+        volume_text=volume_text,
+        alert_delay_minutes=max(
+            0.0,
+            alert_delay_minutes,
+        ),
+        candle_time=candle_time,
+    )
+
+    # Update timing information in every successfully
+    # delivered destination.
+    for sent_message in sent_messages:
+
+        try:
+
+            telegram_api_request(
+                "editMessageText",
+                {
+                    "chat_id": sent_message["chat_id"],
+                    "message_id": sent_message["message_id"],
+                    "text": final_text,
+                    "parse_mode": "HTML",
+                },
+            )
+
+            logging.info(
+                "Final RSI alert updated successfully. "
+                "Destination: %s Message ID: %s",
+                sent_message["chat_id"],
+                sent_message["message_id"],
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Message sent, but timing update failed. "
+                "Destination: %s Message ID: %s",
+                sent_message["chat_id"],
+                sent_message["message_id"],
+            )
+
+    if send_errors:
+
+        raise RuntimeError(
+            "RSI alert was not delivered to every destination. "
+            + " | ".join(send_errors)
+        )
+
+    logging.info(
+        "RSI alert sent successfully to private chat "
+        "and VIP channel: %s %s %s",
+        symbol,
+        timeframe,
+        direction,
+    )
+
+
+# ============================================================
+# TELEGRAM WEBHOOK CHECK
+# ============================================================
+
 def check_telegram_webhook():
 
     result = telegram_api_request(
@@ -783,13 +874,15 @@ def check_telegram_webhook():
     return True
 
 
+# ============================================================
+# TELEGRAM PRIVATE MESSAGE FORWARDING
+# ============================================================
+
 def copy_private_message(message):
 
     sender = message.get("from", {})
-
     sender_id = sender.get("id")
 
-    # Only the authorized account is allowed
     if sender_id != TELEGRAM_ALLOWED_USER_ID:
 
         logging.warning(
@@ -800,7 +893,6 @@ def copy_private_message(message):
 
         return True
 
-    # Accept messages only from private chats
     chat = message.get("chat", {})
 
     if chat.get("type") != "private":
@@ -812,7 +904,6 @@ def copy_private_message(message):
         return True
 
     source_chat_id = chat.get("id")
-
     message_id = message.get("message_id")
 
     if source_chat_id is None or message_id is None:
@@ -823,8 +914,6 @@ def copy_private_message(message):
 
         return True
 
-    # Copy the original message to the VIP channel
-    # Text, photos, videos and supported media are preserved.
     telegram_api_request(
         "copyMessage",
         {
@@ -865,8 +954,6 @@ def process_telegram_updates(updates):
 
                 copy_private_message(message)
 
-            # Advance offset only after successful processing.
-            # This prevents retrying the same update in this session.
             _telegram_update_offset = update_id + 1
 
         except Exception:
@@ -877,8 +964,6 @@ def process_telegram_updates(updates):
                 update_id,
             )
 
-            # Stop processing this batch so the failed update
-            # is not acknowledged by a later offset request.
             return
 
 
@@ -890,7 +975,6 @@ def telegram_receiver():
         "Starting Telegram private message receiver."
     )
 
-    # Never remove or modify an existing webhook automatically.
     try:
 
         if not check_telegram_webhook():
@@ -995,7 +1079,7 @@ def start_telegram_receiver():
 
 
 # ============================================================
-# ORIGINAL BINGX SCAN CYCLE
+# BINGX SCAN CYCLE
 # ============================================================
 
 def scan_cycle(state):
@@ -1026,14 +1110,11 @@ def scan_cycle(state):
     ) as executor:
 
         futures = {
-
             executor.submit(
                 scan_one_symbol,
                 symbol,
             ): symbol
-
             for symbol in symbols
-
         }
 
         for future in as_completed(futures):
@@ -1099,7 +1180,6 @@ def scan_cycle(state):
             price = get_latest_price(symbol)
 
             ticker = ticker_map.get(symbol, {})
-
             quote_volume = ticker.get("quoteVolume")
 
             if quote_volume is None:
@@ -1116,7 +1196,7 @@ def scan_cycle(state):
                 symbol=symbol,
                 timeframe=timeframe,
                 signal_label=signal_label,
-                direction=direction.capitalize(),
+                direction=direction.upper(),
                 price=price,
                 detected_at=detected_at,
                 volume_text=volume_text,
@@ -1176,8 +1256,6 @@ def main():
         pause_seconds,
     )
 
-    # Start private Telegram receiver independently
-    # of the BingX scanning process.
     start_telegram_receiver()
 
     cycle_number = 0
@@ -1185,7 +1263,6 @@ def main():
     while time.monotonic() < stop_at:
 
         cycle_number += 1
-
         cycle_started = time.monotonic()
 
         logging.info(
@@ -1231,7 +1308,6 @@ def main():
         if sleep_for:
             time.sleep(sleep_for)
 
-    # Stop the receiver when the scanner session ends.
     _telegram_stop_event.set()
 
     save_state(state)
